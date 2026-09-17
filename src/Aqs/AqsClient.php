@@ -6,6 +6,7 @@ namespace MediaWiki\Extension\ImpactModule\Aqs;
 
 use InvalidArgumentException;
 use LogicException;
+use MediaWiki\Extension\ImpactModule\Prefetch\IPrefetcher;
 use MediaWiki\Extension\ImpactModule\User\CentralUserIdResolver;
 use MediaWiki\Http\HttpRequestFactory;
 use MediaWiki\Json\FormatJson;
@@ -13,7 +14,7 @@ use MediaWiki\User\UserIdentity;
 use Wikimedia\MapCacheLRU\MapCacheLRU;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
 
-class AqsClient {
+class AqsClient implements IPrefetcher {
 
 	/**
 	 * Number of days AQS may need to ingest new data.
@@ -84,6 +85,8 @@ class AqsClient {
 	}
 
 	/**
+	 * @inheritDoc
+	 *
 	 * Start registering requested URLs instead of fetching them.
 	 *
 	 * While collecting, an endpoint access that is not memoized yet registers
@@ -97,6 +100,8 @@ class AqsClient {
 	}
 
 	/**
+	 * @inheritDoc
+	 *
 	 * Fetch everything registered since startCollecting() in one parallel
 	 * batch, and memoize the results.
 	 *

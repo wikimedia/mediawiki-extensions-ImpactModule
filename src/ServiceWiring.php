@@ -30,6 +30,7 @@ return [
 			$services->getMainWANObjectCache(),
 			$imServices->getLogger(),
 			$imServices->getMetricFactory(),
+			$imServices->getAqsClient(),
 		);
 	},
 	'ImpactModuleCentralUserIdResolver' => static function (

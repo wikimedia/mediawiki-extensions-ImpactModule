@@ -7,10 +7,12 @@ namespace MediaWiki\Extension\ImpactModule\Tests\Unit\Metrics;
 use MediaWiki\Config\HashConfig;
 use MediaWiki\Extension\ImpactModule\Metrics\Cache\CachePolicy;
 use MediaWiki\Extension\ImpactModule\Metrics\Metric\IMetric;
+use MediaWiki\Extension\ImpactModule\Metrics\Metric\IPrefetchingMetric;
 use MediaWiki\Extension\ImpactModule\Metrics\MetricComputer;
 use MediaWiki\Extension\ImpactModule\Metrics\MetricFactory;
 use MediaWiki\Extension\ImpactModule\Metrics\MetricResult;
 use MediaWiki\Extension\ImpactModule\Metrics\MetricState;
+use MediaWiki\Extension\ImpactModule\Prefetch\IPrefetcher;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityValue;
 use MediaWikiUnitTestCase;
@@ -67,7 +69,8 @@ class MetricComputerTest extends MediaWikiUnitTestCase {
 			new JsonCodec(),
 			new WANObjectCache( [ 'cache' => $this->cache ] ),
 			new NullLogger(),
-			$factory
+			$factory,
+			$this->createMock( IPrefetcher::class )
 		);
 	}
 
@@ -250,22 +253,57 @@ class MetricComputerTest extends MediaWikiUnitTestCase {
 		$factory->expects( $this->once() )
 			->method( 'getEnabledIds' )
 			->willReturn( array_keys( $metricIdsAndResults ) );
-		$factory->expects( $this->exactly( count( $metricIdsAndResults ) ) )
+		// Once per metric for the declaration pass, once more to compute it
+		$metrics = [];
+		$factory->expects( $this->exactly( 2 * count( $metricIdsAndResults ) ) )
 			->method( 'getMetric' )
-			->willReturnCallback( function ( string $metricId ) use ( $metricIdsAndResults, $user ) {
+			->willReturnCallback( function ( string $metricId ) use (
+				&$metrics, $metricIdsAndResults, $user
+			) {
 				$this->assertArrayHasKey( $metricId, $metricIdsAndResults );
-				$metric = $this->getAvailableMetricMock( $user, CachePolicy::newCachePolicy( 60 ) );
-				$metric->expects( $this->once() )
-					->method( 'computeMetric' )
-					->with( $user )
-					->willReturn( $metricIdsAndResults[$metricId] );
-				return $metric;
+				if ( !isset( $metrics[$metricId] ) ) {
+					$metric = $this->getAvailableMetricMock( $user, CachePolicy::newCachePolicy( 60 ) );
+					$metric->expects( $this->once() )
+						->method( 'computeMetric' )
+						->with( $user )
+						->willReturn( $metricIdsAndResults[$metricId] );
+					$metrics[$metricId] = $metric;
+				}
+				return $metrics[$metricId];
 			} );
 
 		$this->assertEquals(
 			$metricIdsAndResults,
 			$this->getComputer( $factory )->getMetricResults( $user )
 		);
+	}
+
+	public function testCachedMetricIsNotAskedToDeclare() {
+		$user = new UserIdentityValue( 1, 'Admin' );
+
+		$metric = $this->createMock( IPrefetchingMetric::class );
+		$metric->method( 'getCachePolicy' )
+			->willReturn( CachePolicy::newCachePolicy( 60 ) );
+		$metric->method( 'isAvailableForUser' )
+			->willReturn( true );
+		$metric->method( 'computeMetric' )
+			->willReturn( MetricResult::ready( 42 ) );
+		// The point of the test: declared for the cache miss, never again
+		$metric->expects( $this->once() )
+			->method( 'prefetch' )
+			->with( $user );
+
+		$factory = $this->createNoOpMock( MetricFactory::class, [ 'getEnabledIds', 'getMetric' ] );
+		$factory->method( 'getEnabledIds' )
+			->willReturn( [ 'metric-id' ] );
+		$factory->method( 'getMetric' )
+			->willReturn( $metric );
+
+		$computer = $this->getComputer( $factory );
+		// Cache miss, so the metric is asked to declare what it needs
+		$computer->getMetricResults( $user );
+		// Cache hit, so there is nothing for it to declare
+		$computer->getMetricResults( $user );
 	}
 
 	public function testUnknownCachePolicy() {
