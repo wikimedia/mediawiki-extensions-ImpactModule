@@ -4,11 +4,14 @@ declare( strict_types = 1 );
 
 namespace MediaWiki\Extension\ImpactModule\Tests\Integration\Aqs;
 
+use MediaWiki\Extension\ImpactModule\Aqs\AqsClient;
 use MediaWiki\Extension\ImpactModule\Aqs\AqsError;
 use MediaWiki\Extension\ImpactModule\Aqs\AqsPageType;
 use MediaWiki\Extension\ImpactModule\ImpactModuleServices;
 use MediaWiki\Http\MWHttpRequest;
 use MediaWiki\Json\FormatJson;
+use MediaWiki\User\UserIdentity;
+use MediaWiki\User\UserIdentityValue;
 use MediaWikiIntegrationTestCase;
 use MockHttpTrait;
 use StatusValue;
@@ -18,10 +21,34 @@ use Wikimedia\Timestamp\ConvertibleTimestamp;
  * @covers \MediaWiki\Extension\ImpactModule\Aqs\AqsClient
  * @covers \MediaWiki\Extension\ImpactModule\Aqs\AqsError
  * @covers \MediaWiki\Extension\ImpactModule\Aqs\AqsResponseParser
- * @group Database
  */
 class AqsClientTest extends MediaWikiIntegrationTestCase {
 	use MockHttpTrait;
+
+	private const CENTRAL_ID = 12345;
+
+	private function getUser(): UserIdentity {
+		return new UserIdentityValue( 1, 'Admin' );
+	}
+
+	/**
+	 * AqsClient keys its endpoints by central user ID, but which ID a given
+	 * local user has is not this class's concern, and the answer depends on
+	 * which CentralIdLookup provider happens to be installed: the default one
+	 * reports local user IDs, while CentralAuth reports 0 for any account that
+	 * is not attached on this wiki. Pin it so these tests exercise AqsClient
+	 * either way, and need no database.
+	 *
+	 * Pinned here rather than in setUp() because installMockHttp() goes through
+	 * setService(), which resets every service instance that was not itself set
+	 * that way - the resolver included, and with it anything pinned on it.
+	 */
+	private function getClient(): AqsClient {
+		$imServices = ImpactModuleServices::wrap( $this->getServiceContainer() );
+		$imServices->getCentralUserIdResolver()
+			->setDebugCentralUserId( self::CENTRAL_ID );
+		return $imServices->getAqsClient();
+	}
 
 	public function testHTTPNotFound() {
 		ConvertibleTimestamp::setFakeTime( '20260116000000' );
@@ -32,9 +59,9 @@ class AqsClientTest extends MediaWikiIntegrationTestCase {
 			->willReturn( 404 );
 		$this->installMockHttp( $mockRequest );
 
-		$client = ImpactModuleServices::wrap( $this->getServiceContainer() )->getAqsClient();
+		$client = $this->getClient();
 		$data = $client->getEditsPerDay(
-			$this->getTestUser()->getUserIdentity(),
+			$this->getUser(),
 			AqsPageType::All,
 			2
 		);
@@ -53,12 +80,12 @@ class AqsClientTest extends MediaWikiIntegrationTestCase {
 			->willReturn( 500 );
 		$this->installMockHttp( $mockRequest );
 
-		$client = ImpactModuleServices::wrap( $this->getServiceContainer() )->getAqsClient();
+		$client = $this->getClient();
 
 		$this->expectException( AqsError::class );
 		try {
 			$client->getEditsPerDay(
-				$this->getTestUser()->getUserIdentity(),
+				$this->getUser(),
 				AqsPageType::All,
 				2
 			);
@@ -88,11 +115,11 @@ class AqsClientTest extends MediaWikiIntegrationTestCase {
 			->willReturn( $data );
 		$this->installMockHttp( $mockRequest );
 
-		$client = ImpactModuleServices::wrap( $this->getServiceContainer() )->getAqsClient();
+		$client = $this->getClient();
 
 		$this->expectException( AqsError::class );
 		$client->getEditsPerDay(
-			$this->getTestUser()->getUserIdentity(),
+			$this->getUser(),
 			AqsPageType::All,
 			2
 		);
@@ -130,10 +157,10 @@ class AqsClientTest extends MediaWikiIntegrationTestCase {
 			] ) );
 		$this->installMockHttp( $mockRequest );
 
-		$client = ImpactModuleServices::wrap( $this->getServiceContainer() )->getAqsClient();
+		$client = $this->getClient();
 
 		$data = $client->getEditsPerDay(
-			$this->getTestUser()->getUserIdentity(),
+			$this->getUser(),
 			AqsPageType::All,
 			15
 		);
