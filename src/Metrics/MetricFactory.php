@@ -7,6 +7,7 @@ namespace MediaWiki\Extension\ImpactModule\Metrics;
 use MediaWiki\Config\Config;
 use MediaWiki\Extension\ImpactModule\Metrics\Metric\ExampleMetric;
 use MediaWiki\Extension\ImpactModule\Metrics\Metric\IMetric;
+use MediaWiki\Extension\ImpactModule\Metrics\Metric\LongestStreakMetric;
 use Wikimedia\ObjectFactory\ObjectFactory;
 
 class MetricFactory {
@@ -14,6 +15,13 @@ class MetricFactory {
 	private const METRICS_SPECS = [
 		ExampleMetric::ID => [
 			'class' => ExampleMetric::class,
+		],
+		LongestStreakMetric::ID => [
+			'class' => LongestStreakMetric::class,
+			'services' => [
+				'ImpactModuleCentralUserIdResolver',
+				'ImpactModuleAqsClient',
+			],
 		],
 	];
 

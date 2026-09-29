@@ -21,7 +21,8 @@
 		"ImpactModuleEnabledMetrics": {
 			"description": "List of enabled metrics IDs",
 			"value": [
-				"example-metric"
+				"example-metric",
+				"longest-streak"
 			],
 			"merge_strategy": "provide_default"
 		},
