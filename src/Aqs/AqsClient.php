@@ -6,15 +6,14 @@ namespace MediaWiki\Extension\ImpactModule\Aqs;
 
 use InvalidArgumentException;
 use LogicException;
-use MediaWiki\Extension\ImpactModule\Prefetch\IPrefetcher;
+use MediaWiki\Extension\ImpactModule\Http\BatchingHttpClient;
+use MediaWiki\Extension\ImpactModule\Http\HttpRequestSpec;
 use MediaWiki\Extension\ImpactModule\User\CentralUserIdResolver;
-use MediaWiki\Http\HttpRequestFactory;
 use MediaWiki\Json\FormatJson;
 use MediaWiki\User\UserIdentity;
-use Wikimedia\MapCacheLRU\MapCacheLRU;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
 
-class AqsClient implements IPrefetcher {
+class AqsClient {
 
 	/**
 	 * Number of days AQS may need to ingest new data.
@@ -29,18 +28,13 @@ class AqsClient implements IPrefetcher {
 	private const int AQS_TIMEOUT = 5;
 
 	private readonly AqsResponseParser $responseParser;
-	private readonly MapCacheLRU $cache;
-	private bool $collecting = false;
-	/** @var array<string,true> Set of URLs registered while collecting */
-	private array $pendingUrls = [];
 
 	public function __construct(
 		private readonly CentralUserIdResolver $centralUserIdResolver,
-		private readonly HttpRequestFactory $httpRequestFactory,
+		private readonly BatchingHttpClient $httpClient,
 		private readonly string $baseUrl
 	) {
 		$this->responseParser = new AqsResponseParser();
-		$this->cache = new MapCacheLRU( 1000 );
 	}
 
 	/**
@@ -85,85 +79,6 @@ class AqsClient implements IPrefetcher {
 	}
 
 	/**
-	 * @inheritDoc
-	 *
-	 * Start registering requested URLs instead of fetching them.
-	 *
-	 * While collecting, an endpoint access that is not memoized yet registers
-	 * its URL and returns the same "no data" value an HTTP 404 produces, so
-	 * callers run to completion without performing any I/O. Pass over the
-	 * callers once to let them declare what they need, then call
-	 * flushCollected() to fetch all of it at once.
-	 */
-	public function startCollecting(): void {
-		$this->collecting = true;
-	}
-
-	/**
-	 * @inheritDoc
-	 *
-	 * Fetch everything registered since startCollecting() in one parallel
-	 * batch, and memoize the results.
-	 *
-	 * Stops collecting, whether or not anything was registered.
-	 *
-	 * Never throws: a request that failed is memoized as its own error and
-	 * rethrown when a caller actually asks for that URL, so one broken
-	 * endpoint neither takes out the whole batch nor gets quietly retried one
-	 * request at a time afterwards.
-	 */
-	public function flushCollected(): void {
-		$this->collecting = false;
-		$urls = array_keys( $this->pendingUrls );
-		$this->pendingUrls = [];
-		if ( !$urls ) {
-			return;
-		}
-
-		$httpMethod = 'GET';
-		$reqs = [];
-		foreach ( $urls as $url ) {
-			// Keyed by URL, so a request that several callers asked for is made once
-			$reqs[$url] = [ 'method' => $httpMethod, 'url' => $url ];
-		}
-
-		$results = $this->httpRequestFactory
-			->createMultiClient( [ 'reqTimeout' => self::AQS_TIMEOUT ] )
-			->runMulti( $reqs, [], __METHOD__ );
-
-		foreach ( $results as $url => $req ) {
-			$cacheKey = $this->cache->makeKey( $httpMethod, $url );
-			try {
-				$this->cache->set( $cacheKey, $this->interpretMultiResponse( $req['response'] ) );
-			} catch ( AqsError $e ) {
-				$this->cache->set( $cacheKey, $e );
-			}
-		}
-	}
-
-	/**
-	 * Interpret one runMulti() response map the way downloadAqsUrl()
-	 * interprets a single request.
-	 *
-	 * @return array|null Decoded response, or null when AQS has no data
-	 * @throws AqsError on transport failure or an unexpected response shape
-	 */
-	private function interpretMultiResponse( array $response ): ?array {
-		$code = (int)$response['code'];
-		if ( $code === 404 ) {
-			// No data in AQS
-			return null;
-		}
-		if ( $response['error'] !== '' || $code < 200 || $code > 299 ) {
-			throw AqsError::newFromMessage(
-				'AQS request failed with HTTP ' . $code
-					. ( $response['error'] !== '' ? ': ' . $response['error'] : '' )
-			);
-		}
-		return $this->parseResponseBody( (string)$response['body'] );
-	}
-
-	/**
 	 * @throws AqsError when the body is not a JSON array
 	 */
 	private function parseResponseBody( string $body ): array {
@@ -179,65 +94,39 @@ class AqsClient implements IPrefetcher {
 		return $data;
 	}
 
-	private function downloadAqsUrl( string $httpMethod, string $url ): ?array {
-		$request = $this->httpRequestFactory->create(
-			$url,
-			[
-				'method' => $httpMethod,
-				'timeout' => self::AQS_TIMEOUT,
-			],
-			__METHOD__
-		);
-		$httpStatus = $request->execute();
-		if ( !$httpStatus->isOK() ) {
-			// Request failed: either HTTP 404 (means no data in AQS), or something else
-			// TODO: log this somehow?
-
-			if ( $request->getStatus() === 404 ) {
-				return null;
-			}
-
-			throw AqsError::newFromStatus( $httpStatus );
-		}
-
-		return $this->parseResponseBody( $request->getContent() );
-	}
-
 	/**
-	 * Build AQS URL and download it
+	 * Build an AQS URL and ask the shared transport for it.
 	 *
-	 * This implements memoization, to ensure the same URL is not accessed multiple times.
+	 * What a response means is decided here rather than by the transport: to
+	 * AQS an HTTP 404 says it holds no data for the range, which is not a
+	 * failure. The same absence is reported while the transport is collecting,
+	 * so a caller in a declaration pass completes without any I/O.
+	 *
+	 * @return array|null Decoded response, or null when AQS has no data
+	 * @throws AqsError on transport failure or an unexpected response shape
 	 */
 	private function accessAqsEndpoint( array $params ): ?array {
-		// Constant right now, but used in two places
-		$httpMethod = 'GET';
 		$url = implode( '/', array_merge( [ $this->baseUrl ], $params ) );
-		$cacheKey = $this->cache->makeKey( $httpMethod, $url );
+		$response = $this->httpClient->request(
+			new HttpRequestSpec( $url, self::AQS_TIMEOUT )
+		);
 
-		if ( $this->collecting && !$this->cache->has( $cacheKey ) ) {
-			$this->pendingUrls[$url] = true;
-			// The value an HTTP 404 yields, so the caller completes without
-			// any I/O. A collecting pass discards its result anyway.
+		if ( $response === null ) {
+			// Registered for the next batch, nothing fetched yet
 			return null;
 		}
-
-		$response = $this->cache->getWithSetCallback(
-			$cacheKey,
-			function () use ( $httpMethod, $url ) {
-				try {
-					return $this->downloadAqsUrl( $httpMethod, $url );
-				} catch ( AqsError $e ) {
-					// Memoized like a batched failure, rather than left for the
-					// next caller of this URL to request all over again
-					return $e;
-				}
-			}
-		);
-		if ( $response instanceof AqsError ) {
-			// Memoized failure, from either path
-			throw $response;
+		if ( $response->getCode() === 404 ) {
+			// No data in AQS
+			return null;
 		}
-		return $response;
+		if ( !$response->isSuccess() ) {
+			$detail = $response->getFailureDetail();
+			throw AqsError::newFromMessage(
+				'AQS request failed with HTTP ' . $response->getCode()
+					. ( $detail !== '' ? ': ' . $detail : '' )
+			);
+		}
+		return $this->parseResponseBody( $response->getBody() );
 	}
 
 	/**

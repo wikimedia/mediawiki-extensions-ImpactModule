@@ -3,6 +3,7 @@
 declare( strict_types = 1 );
 
 use MediaWiki\Extension\ImpactModule\Aqs\AqsClient;
+use MediaWiki\Extension\ImpactModule\Http\BatchingHttpClient;
 use MediaWiki\Extension\ImpactModule\ImpactModuleServices;
 use MediaWiki\Extension\ImpactModule\Metrics\MetricComputer;
 use MediaWiki\Extension\ImpactModule\Metrics\MetricFactory;
@@ -17,7 +18,7 @@ return [
 
 		return new AqsClient(
 			$imServices->getCentralUserIdResolver(),
-			$services->getHttpRequestFactory(),
+			$imServices->getBatchingHttpClient(),
 			$services->getMainConfig()->get( 'ImpactModuleAqsBaseURL' )
 		);
 	},
@@ -30,8 +31,13 @@ return [
 			$services->getMainWANObjectCache(),
 			$imServices->getLogger(),
 			$imServices->getMetricFactory(),
-			$imServices->getAqsClient(),
+			$imServices->getBatchingHttpClient(),
 		);
+	},
+	'ImpactModuleBatchingHttpClient' => static function (
+		MediaWikiServices $services
+	): BatchingHttpClient {
+		return new BatchingHttpClient( $services->getHttpRequestFactory() );
 	},
 	'ImpactModuleCentralUserIdResolver' => static function (
 		MediaWikiServices $services

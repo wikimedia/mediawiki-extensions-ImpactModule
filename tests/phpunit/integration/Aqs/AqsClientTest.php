@@ -8,13 +8,12 @@ use MediaWiki\Extension\ImpactModule\Aqs\AqsClient;
 use MediaWiki\Extension\ImpactModule\Aqs\AqsError;
 use MediaWiki\Extension\ImpactModule\Aqs\AqsPageType;
 use MediaWiki\Extension\ImpactModule\ImpactModuleServices;
-use MediaWiki\Http\MWHttpRequest;
 use MediaWiki\Json\FormatJson;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityValue;
 use MediaWikiIntegrationTestCase;
 use MockHttpTrait;
-use StatusValue;
+use Wikimedia\Http\MultiHttpClient;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
 
 /**
@@ -50,14 +49,32 @@ class AqsClientTest extends MediaWikiIntegrationTestCase {
 		return $imServices->getAqsClient();
 	}
 
+	/**
+	 * Answer every request in the batch with one response.
+	 *
+	 * The shared transport batches even a single request, so these tests mock
+	 * MultiHttpClient rather than a lone MWHttpRequest. Installing it also
+	 * makes any call to HttpRequestFactory::create() fail the test.
+	 */
+	private function installSingleResponse( array $response ): void {
+		$multiClient = $this->createNoOpMock( MultiHttpClient::class, [ 'runMulti' ] );
+		$multiClient->method( 'runMulti' )->willReturnCallback(
+			static function ( array $reqs ) use ( $response ) {
+				foreach ( $reqs as &$req ) {
+					$req['response'] = $response + [
+						'code' => 200, 'reason' => '', 'headers' => [],
+						'body' => '', 'error' => '',
+					];
+				}
+				return $reqs;
+			}
+		);
+		$this->installMockHttp( $multiClient );
+	}
+
 	public function testHTTPNotFound() {
 		ConvertibleTimestamp::setFakeTime( '20260116000000' );
-		$mockRequest = $this->createMock( MWHttpRequest::class );
-		$mockRequest->method( 'execute' )
-			->willReturn( StatusValue::newFatal( 'http' ) );
-		$mockRequest->method( 'getStatus' )
-			->willReturn( 404 );
-		$this->installMockHttp( $mockRequest );
+		$this->installSingleResponse( [ 'code' => 404 ] );
 
 		$client = $this->getClient();
 		$data = $client->getEditsPerDay(
@@ -72,13 +89,7 @@ class AqsClientTest extends MediaWikiIntegrationTestCase {
 	}
 
 	public function testHTTPError() {
-		$httpStatus = StatusValue::newFatal( 'http' );
-		$mockRequest = $this->createMock( MWHttpRequest::class );
-		$mockRequest->method( 'execute' )
-			->willReturn( $httpStatus );
-		$mockRequest->method( 'getStatus' )
-			->willReturn( 500 );
-		$this->installMockHttp( $mockRequest );
+		$this->installSingleResponse( [ 'code' => 500, 'reason' => 'Internal Server Error' ] );
 
 		$client = $this->getClient();
 
@@ -90,7 +101,11 @@ class AqsClientTest extends MediaWikiIntegrationTestCase {
 				2
 			);
 		} catch ( AqsError $e ) {
-			$this->assertSame( $httpStatus, $e->getStatusValue() );
+			$this->assertStringContainsString(
+				'HTTP 500: Internal Server Error',
+				$e->getMessage(),
+				'the failure says what came back'
+			);
 			throw $e;
 		}
 	}
@@ -107,13 +122,8 @@ class AqsClientTest extends MediaWikiIntegrationTestCase {
 	 * @dataProvider provideTestNonArray
 	 */
 	public function testNonArray( string $data ) {
-		$mockRequest = $this->createMock( MWHttpRequest::class );
-		$mockRequest->method( 'execute' )
-			->willReturn( StatusValue::newGood() );
-		$mockRequest->method( 'getContent' )
-			// needs to be something FormatJson parses
-			->willReturn( $data );
-		$this->installMockHttp( $mockRequest );
+		// needs to be something FormatJson parses
+		$this->installSingleResponse( [ 'code' => 200, 'body' => $data ] );
 
 		$client = $this->getClient();
 
@@ -127,11 +137,7 @@ class AqsClientTest extends MediaWikiIntegrationTestCase {
 
 	public function testEditsPerDayOK() {
 		ConvertibleTimestamp::setFakeTime( '20260116000000' );
-		$mockRequest = $this->createMock( MWHttpRequest::class );
-		$mockRequest->method( 'execute' )
-			->willReturn( StatusValue::newGood() );
-		$mockRequest->method( 'getContent' )
-			->willReturn( FormatJson::encode( [
+		$this->installSingleResponse( [ 'code' => 200, 'body' => FormatJson::encode( [
 				'context' => [
 					'endpoint' => 'edits/v3/per_editor',
 					'user_central_id' => 34722510,
@@ -154,8 +160,7 @@ class AqsClientTest extends MediaWikiIntegrationTestCase {
 						'edit_count' => 4,
 					],
 				],
-			] ) );
-		$this->installMockHttp( $mockRequest );
+			] ) ] );
 
 		$client = $this->getClient();
 

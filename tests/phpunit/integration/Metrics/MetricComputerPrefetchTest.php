@@ -4,6 +4,7 @@ declare( strict_types = 1 );
 
 namespace MediaWiki\Extension\ImpactModule\Tests\Integration\Metrics;
 
+use MediaWiki\Extension\ImpactModule\Http\HttpRequestSpec;
 use MediaWiki\Extension\ImpactModule\ImpactModuleServices;
 use MediaWiki\Extension\ImpactModule\Metrics\Metric\ExampleMetric;
 use MediaWiki\Extension\ImpactModule\Metrics\Metric\LongestStreakMetric;
@@ -50,6 +51,14 @@ class MetricComputerPrefetchTest extends MediaWikiIntegrationTestCase {
 		return $imServices->getMetricComputer();
 	}
 
+	/**
+	 * The key the transport uses for a GET of this URL, which is also how
+	 * makeFakeHttpMultiClient() matches a response to a request.
+	 */
+	private static function requestKey( string $url ): string {
+		return ( new HttpRequestSpec( $url, 1 ) )->getCacheKey();
+	}
+
 	protected function setUp(): void {
 		parent::setUp();
 		ConvertibleTimestamp::setFakeTime( '20260116000000' );
@@ -68,7 +77,7 @@ class MetricComputerPrefetchTest extends MediaWikiIntegrationTestCase {
 
 	public function testDeclaredDataIsServedFromTheBatch() {
 		$this->installMockHttp( $this->makeFakeHttpMultiClient( [
-			self::EDITS_URL => FormatJson::encode( [ 'items' => [
+			self::requestKey( self::EDITS_URL ) => FormatJson::encode( [ 'items' => [
 				// Three consecutive days, so the longest streak is 3
 				[ 'timestamp' => '2026-01-10T00:00:00.000Z', 'edit_count' => 1 ],
 				[ 'timestamp' => '2026-01-11T00:00:00.000Z', 'edit_count' => 2 ],
@@ -107,7 +116,7 @@ class MetricComputerPrefetchTest extends MediaWikiIntegrationTestCase {
 	public function testMetricsSurviveAFailedBatch() {
 		$this->overrideConfigValue( 'ImpactModuleThrowOnFailures', false );
 		$this->installMockHttp( $this->makeFakeHttpMultiClient( [
-			self::EDITS_URL => [ 'code' => 500, 'reason' => 'Internal Server Error' ],
+			self::requestKey( self::EDITS_URL ) => [ 'code' => 500, 'reason' => 'Internal Server Error' ],
 		] ) );
 
 		$computer = $this->getComputer();
@@ -128,7 +137,7 @@ class MetricComputerPrefetchTest extends MediaWikiIntegrationTestCase {
 
 	public function testNoDataIsAnEmptyStreakRatherThanAFailure() {
 		$this->installMockHttp( $this->makeFakeHttpMultiClient( [
-			self::EDITS_URL => [ 'code' => 404 ],
+			self::requestKey( self::EDITS_URL ) => [ 'code' => 404 ],
 		] ) );
 
 		$computer = $this->getComputer();

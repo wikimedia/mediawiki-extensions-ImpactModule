@@ -7,26 +7,29 @@ namespace MediaWiki\Extension\ImpactModule\Tests\Integration\Aqs;
 use MediaWiki\Extension\ImpactModule\Aqs\AqsClient;
 use MediaWiki\Extension\ImpactModule\Aqs\AqsError;
 use MediaWiki\Extension\ImpactModule\Aqs\AqsPageType;
+use MediaWiki\Extension\ImpactModule\Http\BatchingHttpClient;
+use MediaWiki\Extension\ImpactModule\Http\HttpRequestSpec;
 use MediaWiki\Extension\ImpactModule\ImpactModuleServices;
-use MediaWiki\Http\MWHttpRequest;
 use MediaWiki\Json\FormatJson;
 use MediaWiki\User\UserIdentity;
 use MediaWiki\User\UserIdentityValue;
 use MediaWikiIntegrationTestCase;
 use MockHttpTrait;
-use StatusValue;
 use Wikimedia\Http\MultiHttpClient;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
 
 /**
- * Tests of AqsClient's collect-then-flush mode and of the memoization it
- * shares with the one-request-at-a-time path.
+ * Tests of AqsClient over the shared transport: what it asks for, when, and
+ * how it reads back what arrives.
  *
- * Except where a test says otherwise, each one installs a MultiHttpClient,
- * which makes any call to HttpRequestFactory::create() fail the test. That is
- * the point: it proves the batch is the only I/O, and that nothing is quietly
- * fetched one request at a time afterwards.
+ * Each test installs a MultiHttpClient, which makes any call to
+ * HttpRequestFactory::create() fail the test. That is the point: it proves
+ * every request goes through the transport, and that nothing is quietly
+ * fetched outside a batch.
  *
+ * @covers \MediaWiki\Extension\ImpactModule\Http\BatchingHttpClient
+ * @covers \MediaWiki\Extension\ImpactModule\Http\HttpRequestSpec
+ * @covers \MediaWiki\Extension\ImpactModule\Http\HttpResponse
  * @covers \MediaWiki\Extension\ImpactModule\Aqs\AqsClient
  * @covers \MediaWiki\Extension\ImpactModule\Aqs\AqsError
  */
@@ -68,6 +71,22 @@ class AqsClientPrefetchTest extends MediaWikiIntegrationTestCase {
 		return $imServices->getAqsClient();
 	}
 
+	/**
+	 * The key the transport uses for a GET of this URL, which is also how
+	 * makeFakeHttpMultiClient() matches a response to a request.
+	 *
+	 * Derived rather than written out, so these tests do not care what the key
+	 * looks like. The timeout is not part of it.
+	 */
+	private static function requestKey( string $url ): string {
+		return ( new HttpRequestSpec( $url, 1 ) )->getCacheKey();
+	}
+
+	private function getHttpClient(): BatchingHttpClient {
+		return ImpactModuleServices::wrap( $this->getServiceContainer() )
+			->getBatchingHttpClient();
+	}
+
 	private static function dailySeries( string $countField, array $countByDate ): string {
 		$items = [];
 		foreach ( $countByDate as $date => $count ) {
@@ -78,21 +97,21 @@ class AqsClientPrefetchTest extends MediaWikiIntegrationTestCase {
 
 	public function testFlushCollectedFetchesEverythingAtOnce() {
 		$this->installMockHttp( $this->makeFakeHttpMultiClient( [
-			self::EDITS_URL => self::dailySeries( 'edit_count', [ '2026-01-13' => 3 ] ),
-			self::EDITS_ALL_URL => self::dailySeries( 'edit_count', [ '2026-01-14' => 9 ] ),
+			self::requestKey( self::EDITS_URL ) => self::dailySeries( 'edit_count', [ '2026-01-13' => 3 ] ),
+			self::requestKey( self::EDITS_ALL_URL ) => self::dailySeries( 'edit_count', [ '2026-01-14' => 9 ] ),
 		] ) );
 
 		$client = $this->getClient();
 		$user = $this->getUser();
 
-		$client->startCollecting();
+		$this->getHttpClient()->startCollecting();
 		$this->assertSame(
 			[ '2026-01-13' => 0, '2026-01-14' => 0 ],
 			$client->getEditsPerDay( $user, AqsPageType::Content, self::LAST_DAYS ),
 			'a collecting call reports no data instead of fetching'
 		);
 		$client->getEditsPerDay( $user, AqsPageType::All, self::LAST_DAYS );
-		$client->flushCollected();
+		$this->getHttpClient()->flushCollected();
 
 		$this->assertSame(
 			[ '2026-01-13' => 3, '2026-01-14' => 0 ],
@@ -111,7 +130,7 @@ class AqsClientPrefetchTest extends MediaWikiIntegrationTestCase {
 		$multiClient = $this->createNoOpMock( MultiHttpClient::class, [ 'runMulti' ] );
 		$multiClient->method( 'runMulti' )->willReturnCallback(
 			static function ( array $reqs ) use ( &$collectedReqs ) {
-				$collectedReqs = $reqs;
+				$collectedReqs = array_column( $reqs, 'url' );
 				foreach ( $reqs as &$req ) {
 					$req['response'] = [
 						'code' => 404, 'reason' => '', 'headers' => [], 'body' => '', 'error' => '',
@@ -125,31 +144,31 @@ class AqsClientPrefetchTest extends MediaWikiIntegrationTestCase {
 		$client = $this->getClient();
 		$user = $this->getUser();
 
-		$client->startCollecting();
+		$this->getHttpClient()->startCollecting();
 		// The same request declared twice, as two metrics reading one series would
 		$client->getEditsPerDay( $user, AqsPageType::Content, self::LAST_DAYS );
 		$client->getEditsPerDay( $user, AqsPageType::Content, self::LAST_DAYS );
 		$client->getEditsPerDay( $user, AqsPageType::All, self::LAST_DAYS );
-		$client->flushCollected();
+		$this->getHttpClient()->flushCollected();
 
 		$this->assertSame(
 			[ self::EDITS_URL, self::EDITS_ALL_URL ],
-			array_keys( $collectedReqs ),
+			$collectedReqs,
 			'duplicate declarations collapse into a single request'
 		);
 	}
 
 	public function testFlushCollectedHandlesNoData() {
 		$this->installMockHttp( $this->makeFakeHttpMultiClient( [
-			self::EDITS_URL => [ 'code' => 404 ],
+			self::requestKey( self::EDITS_URL ) => [ 'code' => 404 ],
 		] ) );
 
 		$client = $this->getClient();
 		$user = $this->getUser();
 
-		$client->startCollecting();
+		$this->getHttpClient()->startCollecting();
 		$client->getEditsPerDay( $user, AqsPageType::Content, self::LAST_DAYS );
-		$client->flushCollected();
+		$this->getHttpClient()->flushCollected();
 
 		$this->assertSame(
 			[ '2026-01-13' => 0, '2026-01-14' => 0 ],
@@ -160,16 +179,16 @@ class AqsClientPrefetchTest extends MediaWikiIntegrationTestCase {
 
 	public function testFlushCollectedMemoizesFailures() {
 		$this->installMockHttp( $this->makeFakeHttpMultiClient( [
-			self::EDITS_URL => [ 'code' => 500, 'reason' => 'Internal Server Error' ],
+			self::requestKey( self::EDITS_URL ) => [ 'code' => 500, 'reason' => 'Internal Server Error' ],
 		] ) );
 
 		$client = $this->getClient();
 		$user = $this->getUser();
 
-		$client->startCollecting();
+		$this->getHttpClient()->startCollecting();
 		$client->getEditsPerDay( $user, AqsPageType::Content, self::LAST_DAYS );
 		// A failing request must not make flushing itself throw
-		$client->flushCollected();
+		$this->getHttpClient()->flushCollected();
 
 		// Rethrown on access rather than retried one request at a time
 		$this->expectException( AqsError::class );
@@ -179,15 +198,15 @@ class AqsClientPrefetchTest extends MediaWikiIntegrationTestCase {
 
 	public function testFlushCollectedReportsTransportFailures() {
 		$this->installMockHttp( $this->makeFakeHttpMultiClient( [
-			self::EDITS_URL => [ 'code' => 0, 'error' => 'could not connect' ],
+			self::requestKey( self::EDITS_URL ) => [ 'code' => 0, 'error' => 'could not connect' ],
 		] ) );
 
 		$client = $this->getClient();
 		$user = $this->getUser();
 
-		$client->startCollecting();
+		$this->getHttpClient()->startCollecting();
 		$client->getEditsPerDay( $user, AqsPageType::Content, self::LAST_DAYS );
-		$client->flushCollected();
+		$this->getHttpClient()->flushCollected();
 
 		// A response that never arrived is reported as a transport error
 		$this->expectException( AqsError::class );
@@ -199,25 +218,32 @@ class AqsClientPrefetchTest extends MediaWikiIntegrationTestCase {
 		$this->installMockHttp( $this->createNoOpMock( MultiHttpClient::class ) );
 
 		$client = $this->getClient();
-		$client->startCollecting();
+		$this->getHttpClient()->startCollecting();
 		// No endpoint accessed, so runMulti() must not be called either
-		$client->flushCollected();
+		$this->getHttpClient()->flushCollected();
 		$this->assertTrue( true );
 	}
 
 	/**
-	 * Unlike the rest of this class, this drives the path that fetches one
-	 * request at a time, to check it memoizes a failure the way a batch does.
+	 * A request outside a collecting pass still goes through the transport,
+	 * which makes it on its own but remembers the outcome like any other.
 	 */
 	public function testAFailureOutsideABatchIsMemoizedToo() {
-		$httpStatus = StatusValue::newFatal( 'http' );
-		$mockRequest = $this->createMock( MWHttpRequest::class );
-		$mockRequest->expects( $this->once() )
-			->method( 'execute' )
-			->willReturn( $httpStatus );
-		$mockRequest->method( 'getStatus' )
-			->willReturn( 500 );
-		$this->installMockHttp( $mockRequest );
+		$batches = 0;
+		$multiClient = $this->createNoOpMock( MultiHttpClient::class, [ 'runMulti' ] );
+		$multiClient->method( 'runMulti' )->willReturnCallback(
+			static function ( array $reqs ) use ( &$batches ) {
+				$batches++;
+				foreach ( $reqs as &$req ) {
+					$req['response'] = [
+						'code' => 500, 'reason' => 'Internal Server Error',
+						'headers' => [], 'body' => '', 'error' => '',
+					];
+				}
+				return $reqs;
+			}
+		);
+		$this->installMockHttp( $multiClient );
 
 		$client = $this->getClient();
 		$user = $this->getUser();
@@ -229,9 +255,10 @@ class AqsClientPrefetchTest extends MediaWikiIntegrationTestCase {
 				$client->getEditsPerDay( $user, AqsPageType::Content, self::LAST_DAYS );
 				$this->fail( 'Expected AqsError on attempt ' . $i );
 			} catch ( AqsError $e ) {
-				$this->assertSame( $httpStatus, $e->getStatusValue() );
+				$this->assertStringContainsString( 'HTTP 500', $e->getMessage() );
 			}
 		}
+		$this->assertSame( 1, $batches, 'the second ask was answered without a request' );
 	}
 
 	public function testAlreadyMemoizedRequestsAreNotCollectedAgain() {
@@ -239,7 +266,7 @@ class AqsClientPrefetchTest extends MediaWikiIntegrationTestCase {
 		$multiClient = $this->createNoOpMock( MultiHttpClient::class, [ 'runMulti' ] );
 		$multiClient->method( 'runMulti' )->willReturnCallback(
 			static function ( array $reqs ) use ( &$collectedReqs ) {
-				$collectedReqs[] = array_keys( $reqs );
+				$collectedReqs[] = array_column( $reqs, 'url' );
 				foreach ( $reqs as &$req ) {
 					$req['response'] = [
 						'code' => 404, 'reason' => '', 'headers' => [], 'body' => '', 'error' => '',
@@ -253,13 +280,13 @@ class AqsClientPrefetchTest extends MediaWikiIntegrationTestCase {
 		$client = $this->getClient();
 		$user = $this->getUser();
 
-		$client->startCollecting();
+		$this->getHttpClient()->startCollecting();
 		$client->getEditsPerDay( $user, AqsPageType::Content, self::LAST_DAYS );
-		$client->flushCollected();
+		$this->getHttpClient()->flushCollected();
 
-		$client->startCollecting();
+		$this->getHttpClient()->startCollecting();
 		$client->getEditsPerDay( $user, AqsPageType::Content, self::LAST_DAYS );
-		$client->flushCollected();
+		$this->getHttpClient()->flushCollected();
 
 		$this->assertSame(
 			[ [ self::EDITS_URL ] ],

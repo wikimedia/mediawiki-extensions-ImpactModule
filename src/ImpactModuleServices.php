@@ -5,6 +5,7 @@ declare( strict_types = 1 );
 namespace MediaWiki\Extension\ImpactModule;
 
 use MediaWiki\Extension\ImpactModule\Aqs\AqsClient;
+use MediaWiki\Extension\ImpactModule\Http\BatchingHttpClient;
 use MediaWiki\Extension\ImpactModule\Metrics\MetricComputer;
 use MediaWiki\Extension\ImpactModule\Metrics\MetricFactory;
 use MediaWiki\Extension\ImpactModule\User\CentralUserIdResolver;
@@ -32,6 +33,10 @@ final class ImpactModuleServices {
 
 	public function getAqsClient(): AqsClient {
 		return $this->coreServices->getService( 'ImpactModuleAqsClient' );
+	}
+
+	public function getBatchingHttpClient(): BatchingHttpClient {
+		return $this->coreServices->getService( 'ImpactModuleBatchingHttpClient' );
 	}
 
 	public function getCentralUserIdResolver(): CentralUserIdResolver {
