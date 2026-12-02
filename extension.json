@@ -22,7 +22,8 @@
 			"description": "List of enabled metrics IDs",
 			"value": [
 				"example-metric",
-				"longest-streak"
+				"longest-streak",
+				"edit-count"
 			],
 			"merge_strategy": "provide_default"
 		},

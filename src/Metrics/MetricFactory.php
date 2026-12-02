@@ -5,6 +5,7 @@ declare( strict_types = 1 );
 namespace MediaWiki\Extension\ImpactModule\Metrics;
 
 use MediaWiki\Config\Config;
+use MediaWiki\Extension\ImpactModule\Metrics\Metric\EditCountMetric;
 use MediaWiki\Extension\ImpactModule\Metrics\Metric\ExampleMetric;
 use MediaWiki\Extension\ImpactModule\Metrics\Metric\IMetric;
 use MediaWiki\Extension\ImpactModule\Metrics\Metric\LongestStreakMetric;
@@ -21,6 +22,12 @@ class MetricFactory {
 			'services' => [
 				'ImpactModuleCentralUserIdResolver',
 				'ImpactModuleAqsClient',
+			],
+		],
+		EditCountMetric::ID => [
+			'class' => EditCountMetric::class,
+			'services' => [
+				'UserEditTracker',
 			],
 		],
 	];
